@@ -3,9 +3,11 @@ package robotiq
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"net"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -34,6 +36,7 @@ type fakeRobotiq struct {
 	gto      bool
 	step     int
 	obstacle int
+	silent   bool
 	sets     []string
 }
 
@@ -101,7 +104,14 @@ func (f *fakeRobotiq) serve(conn net.Conn) {
 		if err != nil {
 			return
 		}
-		if _, err := conn.Write([]byte(f.handle(strings.TrimSpace(line)) + "\n")); err != nil {
+		res := f.handle(strings.TrimSpace(line))
+		f.mu.Lock()
+		silent := f.silent
+		f.mu.Unlock()
+		if silent {
+			continue
+		}
+		if _, err := conn.Write([]byte(res + "\n")); err != nil {
 			return
 		}
 	}
@@ -174,13 +184,14 @@ func (f *fakeRobotiq) set(fn func(f *fakeRobotiq)) {
 
 func newTestGripper(conn net.Conn, logger logging.Logger) *robotiqGripper {
 	return &robotiqGripper{
-		Named:      resource.NewName(gripper.API, "test").AsNamed(),
-		conn:       conn,
-		openLimit:  strconv.Itoa(fakeOpenStop),
-		closeLimit: strconv.Itoa(fakeClosedStop),
-		calibrated: true,
-		logger:     logger,
-		opMgr:      operation.NewSingleOperationManager(),
+		Named:           resource.NewName(gripper.API, "test").AsNamed(),
+		conn:            conn,
+		exchangeTimeout: exchangeTimeout,
+		openLimit:       strconv.Itoa(fakeOpenStop),
+		closeLimit:      strconv.Itoa(fakeClosedStop),
+		calibrated:      true,
+		logger:          logger,
+		opMgr:           operation.NewSingleOperationManager(),
 	}
 }
 
@@ -548,4 +559,61 @@ func TestPositionDoCommandsWarnOnce(t *testing.T) {
 	test.That(t, err, test.ShouldBeNil)
 
 	test.That(t, logs.FilterMessageSnippet("deprecated").Len(), test.ShouldEqual, 1)
+}
+
+func requireTimeout(t *testing.T, err error) {
+	t.Helper()
+	test.That(t, err, test.ShouldNotBeNil)
+	test.That(t, errors.Is(err, os.ErrDeadlineExceeded), test.ShouldBeTrue)
+	test.That(t, errors.Is(err, context.Canceled), test.ShouldBeFalse)
+	test.That(t, err.Error(), test.ShouldContainSubstring, "did not respond within")
+}
+
+func TestSilentGripperTimesOut(t *testing.T) {
+	const timeout = 100 * time.Millisecond
+	ctx := context.Background()
+	f, conn := newFakeRobotiq(t, fakeOpenStop, 1)
+	g := newTestGripper(conn, logging.NewTestLogger(t))
+	g.exchangeTimeout = timeout
+
+	errCh := make(chan error, 1)
+	go func() { errCh <- g.SetPercentOpen(ctx, 0, nil) }()
+	waitForMotionFromOpen(t, f)
+	f.set(func(f *fakeRobotiq) { f.silent = true })
+
+	select {
+	case err := <-errCh:
+		requireTimeout(t, err)
+	case <-time.After(4 * timeout):
+		t.Fatal("move did not time out")
+	}
+
+	start := time.Now()
+	moving, err := g.IsMoving(ctx)
+	requireTimeout(t, err)
+	test.That(t, moving, test.ShouldBeFalse)
+	test.That(t, g.opMgr.OpRunning(), test.ShouldBeFalse)
+
+	requireTimeout(t, g.Stop(ctx, nil))
+	test.That(t, time.Since(start), test.ShouldBeLessThan, 4*timeout)
+}
+
+func TestStopDuringSilentMoveReturns(t *testing.T) {
+	const timeout = 100 * time.Millisecond
+	ctx := context.Background()
+	f, conn := newFakeRobotiq(t, fakeOpenStop, 1)
+	g := newTestGripper(conn, logging.NewTestLogger(t))
+	g.exchangeTimeout = timeout
+
+	errCh := make(chan error, 1)
+	go func() { errCh <- g.SetPercentOpen(ctx, 0, nil) }()
+	waitForMotionFromOpen(t, f)
+	f.set(func(f *fakeRobotiq) { f.silent = true })
+
+	start := time.Now()
+	requireTimeout(t, g.Stop(ctx, nil))
+	test.That(t, time.Since(start), test.ShouldBeLessThan, 4*timeout)
+	err := <-errCh
+	test.That(t, err, test.ShouldNotBeNil)
+	test.That(t, g.opMgr.OpRunning(), test.ShouldBeFalse)
 }

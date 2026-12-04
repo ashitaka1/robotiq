@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"math"
 	"net"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -59,8 +60,9 @@ func init() {
 type robotiqGripper struct {
 	resource.Named
 
-	conn   net.Conn
-	connMu sync.Mutex // serializes request/response pairs on conn
+	conn            net.Conn
+	connMu          sync.Mutex // serializes request/response pairs on conn
+	exchangeTimeout time.Duration
 
 	openLimit  string
 	closeLimit string
@@ -72,6 +74,9 @@ type robotiqGripper struct {
 
 	deprecationOnce sync.Once
 }
+
+// exchangeTimeout bounds one request/response pair on the socket.
+const exchangeTimeout = 2 * time.Second
 
 // 2F-85 collision envelope, measured from the ROS-Industrial robotiq_2f_85 URDF + collision meshes
 // (matches the datasheet: 85 mm stroke, ~148 mm wide open, ~163 mm mounting face to closed
@@ -146,13 +151,14 @@ func newGripper(ctx context.Context, conf resource.Config, host string, logger l
 		return nil, err
 	}
 	g := &robotiqGripper{
-		Named:      conf.ResourceName().AsNamed(),
-		conn:       conn,
-		openLimit:  "0",
-		closeLimit: "255",
-		logger:     logger,
-		opMgr:      operation.NewSingleOperationManager(),
-		geometries: []spatialmath.Geometry{},
+		Named:           conf.ResourceName().AsNamed(),
+		conn:            conn,
+		exchangeTimeout: exchangeTimeout,
+		openLimit:       "0",
+		closeLimit:      "255",
+		logger:          logger,
+		opMgr:           operation.NewSingleOperationManager(),
+		geometries:      []spatialmath.Geometry{},
 	}
 
 	init := [][]string{
@@ -219,17 +225,28 @@ func (g *robotiqGripper) Send(msg string) (string, error) {
 	g.connMu.Lock()
 	defer g.connMu.Unlock()
 
+	if err := g.conn.SetDeadline(time.Now().Add(g.exchangeTimeout)); err != nil {
+		return "", err
+	}
+
 	_, err := g.conn.Write([]byte(msg))
 	if err != nil {
-		return "", err
+		return "", g.wrapTimeout(err)
 	}
 
 	res, err := g.read()
 	if err != nil {
-		return "", err
+		return "", g.wrapTimeout(err)
 	}
 
 	return res, err
+}
+
+func (g *robotiqGripper) wrapTimeout(err error) error {
+	if errors.Is(err, os.ErrDeadlineExceeded) {
+		return errors.Wrapf(err, "gripper did not respond within %v", g.exchangeTimeout)
+	}
+	return err
 }
 
 // Set TODO.
