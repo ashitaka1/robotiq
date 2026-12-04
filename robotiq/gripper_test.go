@@ -37,7 +37,9 @@ type fakeRobotiq struct {
 	step     int
 	obstacle int
 	silent   bool
+	jump     bool
 	sets     []string
+	requests []string
 }
 
 func newFakeRobotiq(t *testing.T, pos, step int) (*fakeRobotiq, net.Conn) {
@@ -120,11 +122,17 @@ func (f *fakeRobotiq) serve(conn net.Conn) {
 func (f *fakeRobotiq) handle(line string) string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.requests = append(f.requests, line)
 	fields := strings.Fields(line)
 	if len(fields) == 2 && fields[0] == "GET" {
 		switch fields[1] {
 		case "POS":
-			return fmt.Sprintf("POS %d", f.pos)
+			res := fmt.Sprintf("POS %d", f.pos)
+			if f.jump {
+				lo, hi := f.limit()
+				f.pos = max(lo, min(hi, f.target))
+			}
+			return res
 		case "GTO":
 			if f.gto {
 				return "GTO 1"
@@ -164,16 +172,23 @@ func (f *fakeRobotiq) handle(line string) string {
 }
 
 type fakeState struct {
-	pos    int
-	target int
-	gto    bool
-	sets   []string
+	pos      int
+	target   int
+	gto      bool
+	sets     []string
+	requests []string
 }
 
 func (f *fakeRobotiq) state() fakeState {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return fakeState{pos: f.pos, target: f.target, gto: f.gto, sets: append([]string(nil), f.sets...)}
+	return fakeState{
+		pos:      f.pos,
+		target:   f.target,
+		gto:      f.gto,
+		sets:     append([]string(nil), f.sets...),
+		requests: append([]string(nil), f.requests...),
+	}
 }
 
 func (f *fakeRobotiq) set(fn func(f *fakeRobotiq)) {
@@ -548,6 +563,8 @@ func TestPositionDoCommandsWarnOnce(t *testing.T) {
 	_, conn := newFakeRobotiq(t, 100, 50)
 	logger, logs := logging.NewObservedTestLogger(t)
 	g := newTestGripper(conn, logger)
+	_, otherConn := newFakeRobotiq(t, 100, 50)
+	other := newTestGripper(otherConn, logger)
 
 	resp, err := g.DoCommand(ctx, map[string]interface{}{"get": true})
 	test.That(t, err, test.ShouldBeNil)
@@ -558,7 +575,64 @@ func TestPositionDoCommandsWarnOnce(t *testing.T) {
 	_, err = g.DoCommand(ctx, map[string]interface{}{"set": 130.0, "wait": false})
 	test.That(t, err, test.ShouldBeNil)
 
-	test.That(t, logs.FilterMessageSnippet("deprecated").Len(), test.ShouldEqual, 1)
+	warnings := logs.FilterMessageSnippet("will be removed in a future release").FilterLevelExact(zapcore.WarnLevel)
+	test.That(t, warnings.Len(), test.ShouldEqual, 1)
+	test.That(t, warnings.All()[0].Message, test.ShouldContainSubstring, `DoCommand "get" is deprecated`)
+
+	_, err = other.DoCommand(ctx, map[string]interface{}{"set": 120.0})
+	test.That(t, err, test.ShouldBeNil)
+	warnings = logs.FilterMessageSnippet("will be removed in a future release")
+	test.That(t, warnings.Len(), test.ShouldEqual, 2)
+	test.That(t, warnings.All()[1].Message, test.ShouldContainSubstring, `DoCommand "set" is deprecated`)
+}
+
+func TestSetDoCommandMatchesSetPercentOpen(t *testing.T) {
+	ctx := context.Background()
+	run := func(move func(g *robotiqGripper) error) fakeState {
+		t.Helper()
+		f, conn := newFakeRobotiq(t, 100, 0)
+		f.set(func(f *fakeRobotiq) { f.jump = true })
+		g := newTestGripper(conn, logging.NewTestLogger(t))
+		test.That(t, move(g), test.ShouldBeNil)
+		return f.state()
+	}
+	for _, tc := range []struct {
+		percent float64
+		native  int
+	}{
+		{0, fakeClosedStop},
+		{0.5, 115},
+		{1, fakeOpenStop},
+	} {
+		viaAPI := run(func(g *robotiqGripper) error { return g.SetPercentOpen(ctx, tc.percent, nil) })
+		viaDoCommand := run(func(g *robotiqGripper) error {
+			resp, err := g.DoCommand(ctx, map[string]interface{}{"set": float64(tc.native)})
+			test.That(t, resp["position"], test.ShouldEqual, tc.native)
+			return err
+		})
+		test.That(t, viaAPI.target, test.ShouldEqual, tc.native)
+		test.That(t, viaAPI.requests, test.ShouldResemble, []string{
+			fmt.Sprintf("SET POS %d GTO 1", tc.native), "GET POS", "GET POS",
+		})
+		test.That(t, viaDoCommand.requests, test.ShouldResemble, viaAPI.requests)
+	}
+}
+
+func TestGetDoCommandMatchesPercentOpen(t *testing.T) {
+	ctx := context.Background()
+	_, conn := newFakeRobotiq(t, 100, 50)
+	g := newTestGripper(conn, logging.NewTestLogger(t))
+
+	for _, p := range []float64{0, 0.5, 1} {
+		test.That(t, g.SetPercentOpen(ctx, p, nil), test.ShouldBeNil)
+		resp, err := g.DoCommand(ctx, map[string]interface{}{"get": true})
+		test.That(t, err, test.ShouldBeNil)
+		percent, err := g.PercentOpen(ctx, nil)
+		test.That(t, err, test.ShouldBeNil)
+		fromGet := float64(resp["pos"].(int)-fakeClosedStop) / float64(fakeOpenStop-fakeClosedStop)
+		test.That(t, percent, test.ShouldEqual, fromGet)
+		test.That(t, percent, test.ShouldAlmostEqual, p, 1.0/(fakeClosedStop-fakeOpenStop))
+	}
 }
 
 func requireTimeout(t *testing.T, err error) {

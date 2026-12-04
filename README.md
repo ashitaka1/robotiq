@@ -49,7 +49,7 @@ The gripper supports `SetPercentOpen`, `GetPercentOpen` and `GetProperties` (whi
 ### DoCommand
 
 > [!NOTE]
-> The `get` and `set` commands are deprecated. Use `GetPercentOpen` and `SetPercentOpen` instead. They still work, but the first use logs a warning.
+> The `get` and `set` commands are deprecated and will be removed in a future release. Use `GetPercentOpen` and `SetPercentOpen` instead. They still work, but the first use logs a warning.
 
 Raw position control. Robotiq units: `0` = fully open, `255` = fully closed (bounded by the calibrated open/close limits detected at startup). Any other command returns an error.
 

@@ -439,11 +439,18 @@ func (g *robotiqGripper) SetPercentOpen(ctx context.Context, percentOpen float64
 		return err
 	}
 	pos := int(math.Round(float64(closedPos) + percentOpen*float64(openPos-closedPos)))
+	return g.moveTo(ctx, pos, true)
+}
 
+// moveTo cancels any in-flight move and sends pos, then waits for the jaw to arrive or stall if wait is set.
+func (g *robotiqGripper) moveTo(ctx context.Context, pos int, wait bool) error {
 	ctx, done := g.opMgr.New(ctx)
 	defer done()
 
-	_, err = g.SetPos(ctx, strconv.Itoa(pos))
+	if !wait {
+		return g.setTarget(strconv.Itoa(pos))
+	}
+	_, err := g.SetPos(ctx, strconv.Itoa(pos))
 	return err
 }
 
@@ -520,7 +527,7 @@ func (g *robotiqGripper) Geometries(ctx context.Context, extra map[string]interf
 	return g.geometries, nil
 }
 
-// DoCommand exposes raw position control. Deprecated in favor of SetPercentOpen and PercentOpen.
+// DoCommand exposes raw position control.
 // Raw Robotiq units: 0 = fully open, 255 = fully closed (bounded by calibrated openLimit/closeLimit).
 //
 //	{"get": true}                     -> {"pos": <int>}        current position
@@ -529,9 +536,12 @@ func (g *robotiqGripper) Geometries(ctx context.Context, extra map[string]interf
 //
 // "wait": false is for streaming targets (teleop): the gripper retargets mid-motion, so each
 // new command preempts the last without waiting for the jaw to arrive.
+//
+// Deprecated: the "get" and "set" keys will be removed in a future release; use SetPercentOpen and
+// PercentOpen instead.
 func (g *robotiqGripper) DoCommand(ctx context.Context, cmd map[string]interface{}) (map[string]interface{}, error) {
 	if cmd["get"] == true {
-		g.warnDeprecated(ctx)
+		g.warnDeprecated(ctx, "get")
 		pos, err := g.currentPos()
 		if err != nil {
 			return nil, err
@@ -539,20 +549,10 @@ func (g *robotiqGripper) DoCommand(ctx context.Context, cmd map[string]interface
 		return map[string]interface{}{"pos": pos}, nil
 	}
 	if posF, ok := cmd["set"].(float64); ok {
-		g.warnDeprecated(ctx)
+		g.warnDeprecated(ctx, "set")
 		pos := int(math.Round(math.Max(0, math.Min(255, posF))))
-
-		// Starting a new operation cancels any in-flight Open/Close/blocking set poll loop.
-		ctx, done := g.opMgr.New(ctx)
-		defer done()
-
-		if wait, ok := cmd["wait"].(bool); ok && !wait {
-			if err := g.setTarget(strconv.Itoa(pos)); err != nil {
-				return nil, err
-			}
-			return map[string]interface{}{"position": pos}, nil
-		}
-		if _, err := g.SetPos(ctx, strconv.Itoa(pos)); err != nil {
+		wait, ok := cmd["wait"].(bool)
+		if err := g.moveTo(ctx, pos, !ok || wait); err != nil {
 			return nil, err
 		}
 		return map[string]interface{}{"position": pos}, nil
@@ -560,8 +560,10 @@ func (g *robotiqGripper) DoCommand(ctx context.Context, cmd map[string]interface
 	return nil, errors.Errorf("unknown command %v; expected {\"get\": true} or {\"set\": <0-255>}", cmd)
 }
 
-func (g *robotiqGripper) warnDeprecated(ctx context.Context) {
+func (g *robotiqGripper) warnDeprecated(ctx context.Context, key string) {
 	g.deprecationOnce.Do(func() {
-		g.logger.CWarnf(ctx, "the \"set\" and \"get\" DoCommands are deprecated; use SetPercentOpen and GetPercentOpen instead")
+		g.logger.CWarnf(ctx,
+			"DoCommand %q is deprecated and will be removed in a future release; use the gripper API's SetPercentOpen and GetPercentOpen instead",
+			key)
 	})
 }
