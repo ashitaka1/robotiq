@@ -18,7 +18,6 @@ import (
 	"go.uber.org/zap/zapcore"
 	"go.viam.com/rdk/components/gripper"
 	"go.viam.com/rdk/logging"
-	"go.viam.com/rdk/operation"
 	"go.viam.com/rdk/resource"
 	"go.viam.com/test"
 )
@@ -217,7 +216,6 @@ func newTestGripper(conn net.Conn, logger logging.Logger) *robotiqGripper {
 		closeLimit:      strconv.Itoa(fakeClosedStop),
 		calibrated:      true,
 		logger:          logger,
-		opMgr:           operation.NewSingleOperationManager(),
 	}
 }
 
@@ -677,7 +675,7 @@ func TestSilentGripperTimesOut(t *testing.T) {
 	moving, err := g.IsMoving(ctx)
 	requireTimeout(t, err)
 	test.That(t, moving, test.ShouldBeFalse)
-	test.That(t, g.opMgr.OpRunning(), test.ShouldBeFalse)
+	test.That(t, g.movesBusy.Load(), test.ShouldEqual, 0)
 
 	requireTimeout(t, g.Stop(ctx, nil))
 	test.That(t, time.Since(start), test.ShouldBeLessThan, 4*timeout)
@@ -700,7 +698,7 @@ func TestStopDuringSilentMoveReturns(t *testing.T) {
 	test.That(t, time.Since(start), test.ShouldBeLessThan, 4*timeout)
 	err := <-errCh
 	test.That(t, err, test.ShouldNotBeNil)
-	test.That(t, g.opMgr.OpRunning(), test.ShouldBeFalse)
+	test.That(t, g.movesBusy.Load(), test.ShouldEqual, 0)
 }
 
 func waitFor(t *testing.T, what string, cond func() bool) {
@@ -740,10 +738,7 @@ func TestOlderWaitingMoveDoesNotOverwriteNewer(t *testing.T) {
 
 	test.That(t, <-aCh, test.ShouldBeError, context.Canceled)
 	test.That(t, <-bCh, test.ShouldBeError, context.Canceled)
-	cErr := <-cCh
-	if cErr != nil {
-		test.That(t, cErr, test.ShouldBeError, context.Canceled)
-	}
+	test.That(t, <-cCh, test.ShouldBeNil)
 
 	waitFor(t, "the jaw to settle", func() bool { return !isMoving(t, g) })
 	st := f.state()

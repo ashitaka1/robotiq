@@ -20,7 +20,6 @@ import (
 	"github.com/pkg/errors"
 	"go.viam.com/rdk/components/gripper"
 	"go.viam.com/rdk/logging"
-	"go.viam.com/rdk/operation"
 	"go.viam.com/rdk/referenceframe"
 	"go.viam.com/rdk/resource"
 	"go.viam.com/rdk/spatialmath"
@@ -69,12 +68,13 @@ type robotiqGripper struct {
 	closeLimit string
 	calibrated bool
 	logger     logging.Logger
-	opMgr      *operation.SingleOperationManager
 	geometries []spatialmath.Geometry
 	model      referenceframe.Model
 
 	moveSeq   atomic.Uint64
 	movesBusy atomic.Int64
+	moveMu    sync.Mutex
+	curMove   *gripperMove
 
 	deprecationOnce sync.Once
 }
@@ -161,7 +161,6 @@ func newGripper(ctx context.Context, conf resource.Config, host string, logger l
 		openLimit:       "0",
 		closeLimit:      "255",
 		logger:          logger,
-		opMgr:           operation.NewSingleOperationManager(),
 		geometries:      []spatialmath.Geometry{},
 	}
 
@@ -325,19 +324,51 @@ func (g *robotiqGripper) SetPos(ctx context.Context, pos string) (bool, error) {
 	}
 }
 
-// beginMove claims the operation slot for a motion call. opMgr.New does not order waiters, so a
-// call that gets the slot after a newer call has started returns context.Canceled instead of moving.
+type gripperMove struct {
+	cancel context.CancelFunc
+	done   chan struct{}
+}
+
+// beginMove makes the calling motion the current move, cancelling and waiting out the previous one.
+// A call that has already been superseded by a newer call or Stop returns context.Canceled without
+// moving, so an older call can never cancel a newer one.
 func (g *robotiqGripper) beginMove(ctx context.Context) (context.Context, func(), error) {
 	g.movesBusy.Add(1)
 	seq := g.moveSeq.Add(1)
-	ctx, done := g.opMgr.New(ctx)
+	g.moveMu.Lock()
+	if g.moveSeq.Load() != seq {
+		g.moveMu.Unlock()
+		g.movesBusy.Add(-1)
+		return nil, nil, context.Canceled
+	}
+	prev := g.curMove
+	ctx, cancel := context.WithCancel(ctx)
+	op := &gripperMove{cancel: cancel, done: make(chan struct{})}
+	g.curMove = op
+	g.moveMu.Unlock()
+
 	finish := func() {
-		done()
+		cancel()
+		g.moveMu.Lock()
+		if g.curMove == op {
+			g.curMove = nil
+		}
+		g.moveMu.Unlock()
+		close(op.done)
 		g.movesBusy.Add(-1)
 	}
-	if g.moveSeq.Load() != seq {
-		finish()
-		return nil, nil, context.Canceled
+	if prev != nil {
+		prev.cancel()
+		select {
+		case <-prev.done:
+		case <-ctx.Done():
+			// prev may not have written its target yet, so hold the slot until it exits.
+			go func() {
+				<-prev.done
+				finish()
+			}()
+			return nil, nil, ctx.Err()
+		}
 	}
 	return ctx, finish, nil
 }
@@ -423,7 +454,16 @@ func (g *robotiqGripper) Calibrate(ctx context.Context) error {
 // Stop cancels any in-flight move, which returns a context error, and halts the jaw.
 func (g *robotiqGripper) Stop(ctx context.Context, extra map[string]interface{}) error {
 	g.moveSeq.Add(1)
-	g.opMgr.CancelRunning(ctx)
+	g.moveMu.Lock()
+	op := g.curMove
+	g.moveMu.Unlock()
+	if op != nil {
+		op.cancel()
+		select {
+		case <-op.done:
+		case <-ctx.Done():
+		}
+	}
 	return g.Set("GTO", "0")
 }
 
