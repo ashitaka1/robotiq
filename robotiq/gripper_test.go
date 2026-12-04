@@ -819,3 +819,31 @@ func TestIsMovingHasNoGapAcrossSupersede(t *testing.T) {
 	test.That(t, <-bCh, test.ShouldBeNil)
 	test.That(t, isMoving(t, g), test.ShouldBeFalse)
 }
+
+func TestDeprecatedDoCommandResponses(t *testing.T) {
+	ctx := context.Background()
+	_, conn := newFakeRobotiq(t, 100, 50)
+	g := newTestGripper(conn, logging.NewTestLogger(t))
+
+	notice := func(key string) string {
+		return fmt.Sprintf("DoCommand %q is deprecated and will be removed in a future release; "+
+			"use the gripper API's SetPercentOpen and GetPercentOpen instead", key)
+	}
+	for range 2 {
+		resp, err := g.DoCommand(ctx, map[string]interface{}{"get": true})
+		test.That(t, err, test.ShouldBeNil)
+		test.That(t, resp, test.ShouldResemble, map[string]interface{}{"pos": 100, "deprecated": notice("get")})
+
+		resp, err = g.DoCommand(ctx, map[string]interface{}{"set": 100.0})
+		test.That(t, err, test.ShouldBeNil)
+		test.That(t, resp, test.ShouldResemble, map[string]interface{}{"position": 100, "deprecated": notice("set")})
+
+		resp, err = g.DoCommand(ctx, map[string]interface{}{"set": 100.0, "wait": false})
+		test.That(t, err, test.ShouldBeNil)
+		test.That(t, resp, test.ShouldResemble, map[string]interface{}{"position": 100, "deprecated": notice("set")})
+	}
+
+	resp, err := g.DoCommand(ctx, map[string]interface{}{"other": true})
+	test.That(t, err, test.ShouldNotBeNil)
+	test.That(t, resp, test.ShouldBeNil)
+}

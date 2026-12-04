@@ -575,29 +575,32 @@ func (g *robotiqGripper) Geometries(ctx context.Context, extra map[string]interf
 // SetPercentOpen and PercentOpen instead.
 func (g *robotiqGripper) DoCommand(ctx context.Context, cmd map[string]interface{}) (map[string]interface{}, error) {
 	if cmd["get"] == true {
-		g.warnDeprecated(ctx, "get")
+		deprecated := g.warnDeprecated(ctx, "get")
 		pos, err := g.currentPos()
 		if err != nil {
 			return nil, err
 		}
-		return map[string]interface{}{"pos": pos}, nil
+		return map[string]interface{}{"pos": pos, "deprecated": deprecated}, nil
 	}
 	if posF, ok := cmd["set"].(float64); ok {
-		g.warnDeprecated(ctx, "set")
+		deprecated := g.warnDeprecated(ctx, "set")
 		pos := int(math.Round(math.Max(0, math.Min(255, posF))))
 		wait, ok := cmd["wait"].(bool)
 		if err := g.moveTo(ctx, pos, !ok || wait); err != nil {
 			return nil, err
 		}
-		return map[string]interface{}{"position": pos}, nil
+		return map[string]interface{}{"position": pos, "deprecated": deprecated}, nil
 	}
 	return nil, errors.Errorf("unknown command %v; expected {\"get\": true} or {\"set\": <0-255>}", cmd)
 }
 
-func (g *robotiqGripper) warnDeprecated(ctx context.Context, key string) {
+// warnDeprecated logs the deprecation notice for key once per instance and returns it for the response.
+func (g *robotiqGripper) warnDeprecated(ctx context.Context, key string) string {
+	msg := fmt.Sprintf(
+		"DoCommand %q is deprecated and will be removed in a future release; use the gripper API's SetPercentOpen and GetPercentOpen instead",
+		key)
 	g.deprecationOnce.Do(func() {
-		g.logger.CWarnf(ctx,
-			"DoCommand %q is deprecated and will be removed in a future release; use the gripper API's SetPercentOpen and GetPercentOpen instead",
-			key)
+		g.logger.CWarn(ctx, msg)
 	})
+	return msg
 }
