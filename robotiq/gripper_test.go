@@ -38,6 +38,8 @@ type fakeRobotiq struct {
 	obstacle int
 	silent   bool
 	jump     bool
+	held     chan struct{}
+	release  chan struct{}
 	sets     []string
 	requests []string
 }
@@ -106,12 +108,21 @@ func (f *fakeRobotiq) serve(conn net.Conn) {
 		if err != nil {
 			return
 		}
-		res := f.handle(strings.TrimSpace(line))
+		req := strings.TrimSpace(line)
+		res := f.handle(req)
 		f.mu.Lock()
 		silent := f.silent
+		held, release := f.held, f.release
+		if req == "GET POS" && held != nil {
+			f.held = nil
+		}
 		f.mu.Unlock()
 		if silent {
 			continue
+		}
+		if req == "GET POS" && held != nil {
+			close(held)
+			<-release
 		}
 		if _, err := conn.Write([]byte(res + "\n")); err != nil {
 			return
@@ -690,4 +701,121 @@ func TestStopDuringSilentMoveReturns(t *testing.T) {
 	err := <-errCh
 	test.That(t, err, test.ShouldNotBeNil)
 	test.That(t, g.opMgr.OpRunning(), test.ShouldBeFalse)
+}
+
+func waitFor(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(100 * time.Microsecond)
+	}
+}
+
+func TestOlderWaitingMoveDoesNotOverwriteNewer(t *testing.T) {
+	ctx := context.Background()
+	f, conn := newFakeRobotiq(t, 100, 0)
+	g := newTestGripper(conn, logging.NewTestLogger(t))
+
+	held, release := make(chan struct{}), make(chan struct{})
+	f.set(func(f *fakeRobotiq) { f.held, f.release = held, release })
+	aCh := make(chan error, 1)
+	go func() { aCh <- g.SetPercentOpen(ctx, 0, nil) }()
+	<-held
+
+	bCh := make(chan error, 1)
+	go func() { bCh <- g.SetPercentOpen(ctx, 1, nil) }()
+	waitFor(t, "B to wait for the slot", func() bool { return g.moveSeq.Load() == 2 })
+	time.Sleep(10 * time.Millisecond)
+
+	cCh := make(chan error, 1)
+	go func() { cCh <- g.SetPercentOpen(ctx, 0.5, nil) }()
+	waitFor(t, "C to wait for the slot", func() bool { return g.moveSeq.Load() == 3 })
+	time.Sleep(10 * time.Millisecond)
+
+	f.set(func(f *fakeRobotiq) { f.step = 50 })
+	close(release)
+
+	test.That(t, <-aCh, test.ShouldBeError, context.Canceled)
+	test.That(t, <-bCh, test.ShouldBeError, context.Canceled)
+	cErr := <-cCh
+	if cErr != nil {
+		test.That(t, cErr, test.ShouldBeError, context.Canceled)
+	}
+
+	waitFor(t, "the jaw to settle", func() bool { return !isMoving(t, g) })
+	st := f.state()
+	test.That(t, st.sets, test.ShouldResemble, []string{"POS 227", "GTO 1", "POS 115", "GTO 1"})
+	test.That(t, st.target, test.ShouldEqual, 115)
+	test.That(t, st.pos, test.ShouldEqual, 115)
+}
+
+func TestConcurrentBurstLastEnteredWins(t *testing.T) {
+	ctx := context.Background()
+	f, conn := newFakeRobotiq(t, 100, 0)
+	g := newTestGripper(conn, logging.NewTestLogger(t))
+
+	const calls = 50
+	var wg sync.WaitGroup
+	var lastTarget int
+	for i := range calls {
+		lastTarget = 10 + i*4
+		wg.Add(1)
+		go func(pos int) {
+			defer wg.Done()
+			_, err := g.DoCommand(ctx, map[string]interface{}{"set": float64(pos)})
+			if err != nil {
+				test.That(t, err, test.ShouldBeError, context.Canceled)
+			}
+		}(lastTarget)
+		waitFor(t, "call to enter", func() bool { return g.moveSeq.Load() == uint64(i+1) })
+	}
+	f.set(func(f *fakeRobotiq) { f.step = 50 })
+	wg.Wait()
+
+	waitFor(t, "the jaw to settle", func() bool { return !isMoving(t, g) })
+	st := f.state()
+	test.That(t, st.target, test.ShouldEqual, lastTarget)
+	test.That(t, st.sets[len(st.sets)-2], test.ShouldEqual, "POS "+strconv.Itoa(lastTarget))
+	test.That(t, g.movesBusy.Load(), test.ShouldEqual, 0)
+}
+
+func TestIsMovingHasNoGapAcrossSupersede(t *testing.T) {
+	ctx := context.Background()
+	f, conn := newFakeRobotiq(t, 100, 0)
+	f.set(func(f *fakeRobotiq) { f.jump = true })
+	g := newTestGripper(conn, logging.NewTestLogger(t))
+
+	aCh := make(chan error, 1)
+	go func() { aCh <- g.SetPercentOpen(ctx, 0, nil) }()
+	waitFor(t, "A to reach its target", func() bool { return f.state().pos == fakeClosedStop })
+
+	stop := make(chan struct{})
+	sawFalse := make(chan bool, 1)
+	go func() {
+		seen := false
+		for {
+			select {
+			case <-stop:
+				sawFalse <- seen
+				return
+			default:
+			}
+			if moving, err := g.IsMoving(ctx); err == nil && !moving {
+				seen = true
+			}
+		}
+	}()
+
+	bCh := make(chan error, 1)
+	go func() { bCh <- g.SetPercentOpen(ctx, 1, nil) }()
+	waitFor(t, "B to send its target", func() bool { return len(f.state().sets) == 4 })
+	close(stop)
+
+	test.That(t, <-sawFalse, test.ShouldBeFalse)
+	test.That(t, <-aCh, test.ShouldBeError, context.Canceled)
+	test.That(t, <-bCh, test.ShouldBeNil)
+	test.That(t, isMoving(t, g), test.ShouldBeFalse)
 }

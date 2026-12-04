@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/golang/geo/r3"
@@ -71,6 +72,9 @@ type robotiqGripper struct {
 	opMgr      *operation.SingleOperationManager
 	geometries []spatialmath.Geometry
 	model      referenceframe.Model
+
+	moveSeq   atomic.Uint64
+	movesBusy atomic.Int64
 
 	deprecationOnce sync.Once
 }
@@ -321,27 +325,53 @@ func (g *robotiqGripper) SetPos(ctx context.Context, pos string) (bool, error) {
 	}
 }
 
+// beginMove claims the operation slot for a motion call. opMgr.New does not order waiters, so a
+// call that gets the slot after a newer call has started returns context.Canceled instead of moving.
+func (g *robotiqGripper) beginMove(ctx context.Context) (context.Context, func(), error) {
+	g.movesBusy.Add(1)
+	seq := g.moveSeq.Add(1)
+	ctx, done := g.opMgr.New(ctx)
+	finish := func() {
+		done()
+		g.movesBusy.Add(-1)
+	}
+	if g.moveSeq.Load() != seq {
+		finish()
+		return nil, nil, context.Canceled
+	}
+	return ctx, finish, nil
+}
+
 // Open TODO.
 func (g *robotiqGripper) Open(ctx context.Context, extra map[string]interface{}) error {
-	ctx, done := g.opMgr.New(ctx)
+	ctx, done, err := g.beginMove(ctx)
+	if err != nil {
+		return err
+	}
 	defer done()
 
-	_, err := g.SetPos(ctx, g.openLimit)
+	_, err = g.SetPos(ctx, g.openLimit)
 	return err
 }
 
 // Close TODO.
 func (g *robotiqGripper) Close(ctx context.Context) error {
-	ctx, done := g.opMgr.New(ctx)
+	ctx, done, err := g.beginMove(ctx)
+	if err != nil {
+		return err
+	}
 	defer done()
 
-	_, err := g.SetPos(ctx, g.closeLimit)
+	_, err = g.SetPos(ctx, g.closeLimit)
 	return err
 }
 
 // Grab returns true iff grabbed something.
 func (g *robotiqGripper) Grab(ctx context.Context, extra map[string]interface{}) (bool, error) {
-	ctx, done := g.opMgr.New(ctx)
+	ctx, done, err := g.beginMove(ctx)
+	if err != nil {
+		return false, err
+	}
 	defer done()
 
 	res, err := g.SetPos(ctx, g.closeLimit)
@@ -392,6 +422,7 @@ func (g *robotiqGripper) Calibrate(ctx context.Context) error {
 
 // Stop cancels any in-flight move, which returns a context error, and halts the jaw.
 func (g *robotiqGripper) Stop(ctx context.Context, extra map[string]interface{}) error {
+	g.moveSeq.Add(1)
 	g.opMgr.CancelRunning(ctx)
 	return g.Set("GTO", "0")
 }
@@ -444,13 +475,16 @@ func (g *robotiqGripper) SetPercentOpen(ctx context.Context, percentOpen float64
 
 // moveTo cancels any in-flight move and sends pos, then waits for the jaw to arrive or stall if wait is set.
 func (g *robotiqGripper) moveTo(ctx context.Context, pos int, wait bool) error {
-	ctx, done := g.opMgr.New(ctx)
+	ctx, done, err := g.beginMove(ctx)
+	if err != nil {
+		return err
+	}
 	defer done()
 
 	if !wait {
 		return g.setTarget(strconv.Itoa(pos))
 	}
-	_, err := g.SetPos(ctx, strconv.Itoa(pos))
+	_, err = g.SetPos(ctx, strconv.Itoa(pos))
 	return err
 }
 
@@ -475,7 +509,7 @@ func (g *robotiqGripper) Properties(ctx context.Context, extra map[string]interf
 
 // IsMoving returns true while a move is in flight or the jaw is still travelling to its target.
 func (g *robotiqGripper) IsMoving(ctx context.Context) (bool, error) {
-	if g.opMgr.OpRunning() {
+	if g.movesBusy.Load() > 0 {
 		return true, nil
 	}
 	gto, err := g.Get("GTO")
@@ -537,8 +571,8 @@ func (g *robotiqGripper) Geometries(ctx context.Context, extra map[string]interf
 // "wait": false is for streaming targets (teleop): the gripper retargets mid-motion, so each
 // new command preempts the last without waiting for the jaw to arrive.
 //
-// Deprecated: the "get" and "set" keys will be removed in a future release; use SetPercentOpen and
-// PercentOpen instead.
+// The "get" and "set" commands are deprecated and will be removed in a future release; use
+// SetPercentOpen and PercentOpen instead.
 func (g *robotiqGripper) DoCommand(ctx context.Context, cmd map[string]interface{}) (map[string]interface{}, error) {
 	if cmd["get"] == true {
 		g.warnDeprecated(ctx, "get")
