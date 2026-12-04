@@ -64,10 +64,13 @@ type robotiqGripper struct {
 
 	openLimit  string
 	closeLimit string
+	calibrated bool
 	logger     logging.Logger
 	opMgr      *operation.SingleOperationManager
 	geometries []spatialmath.Geometry
 	model      referenceframe.Model
+
+	deprecationOnce sync.Once
 }
 
 // 2F-85 collision envelope, measured from the ROS-Industrial robotiq_2f_85 URDF + collision meshes
@@ -261,9 +264,14 @@ func (g *robotiqGripper) read() (string, error) {
 	return strings.TrimSpace(string(buf[0:x])), nil
 }
 
+// setTarget sends a new target position. GTO 1 re-arms motion after Stop cleared it.
+func (g *robotiqGripper) setTarget(pos string) error {
+	return g.Set("POS", pos+" GTO 1")
+}
+
 // SetPos returns true iff reached desired position.
 func (g *robotiqGripper) SetPos(ctx context.Context, pos string) (bool, error) {
-	err := g.Set("POS", pos)
+	err := g.setTarget(pos)
 	if err != nil {
 		return false, err
 	}
@@ -359,24 +367,106 @@ func (g *robotiqGripper) Calibrate(ctx context.Context) error {
 		return err
 	}
 	g.closeLimit = x[4:]
+	g.calibrated = true
 
 	g.logger.CDebugf(ctx, "limits %s %s", g.openLimit, g.closeLimit)
 	return nil
 }
 
-// Stop is unimplemented for robotiqGripper.
+// Stop cancels any in-flight move, which returns a context error, and halts the jaw.
 func (g *robotiqGripper) Stop(ctx context.Context, extra map[string]interface{}) error {
-	// RSDK-388: Implement Stop
-	err := g.Set("GTO", "0")
+	g.opMgr.CancelRunning(ctx)
+	return g.Set("GTO", "0")
+}
+
+// limits returns the calibrated open and closed positions in raw Robotiq units.
+func (g *robotiqGripper) limits() (int, int, error) {
+	if !g.calibrated {
+		return 0, 0, errors.New("gripper is not calibrated")
+	}
+	openPos, err := strconv.Atoi(g.openLimit)
+	if err != nil {
+		return 0, 0, errors.Wrapf(err, "bad calibrated open limit %q", g.openLimit)
+	}
+	closedPos, err := strconv.Atoi(g.closeLimit)
+	if err != nil {
+		return 0, 0, errors.Wrapf(err, "bad calibrated close limit %q", g.closeLimit)
+	}
+	if openPos == closedPos {
+		return 0, 0, errors.Errorf("calibrated open and close limits are both %d, recalibrate the gripper", openPos)
+	}
+	return openPos, closedPos, nil
+}
+
+func (g *robotiqGripper) currentPos() (int, error) {
+	raw, err := g.Get("POS")
+	if err != nil {
+		return 0, err
+	}
+	pos, err := strconv.Atoi(strings.TrimPrefix(raw, "POS "))
+	if err != nil {
+		return 0, errors.Wrapf(err, "bad POS response %q", raw)
+	}
+	return pos, nil
+}
+
+// SetPercentOpen moves the jaw to percentOpen of the calibrated range, where 0.0 is the closed
+// limit Grab moves to and 1.0 is the open limit Open moves to. It blocks until the jaw arrives or
+// stalls on an object, and is cancelled by ctx, Stop or any newer move.
+func (g *robotiqGripper) SetPercentOpen(ctx context.Context, percentOpen float64, extra map[string]interface{}) error {
+	if math.IsNaN(percentOpen) || percentOpen < 0 || percentOpen > 1 {
+		return errors.Errorf("percent open must be between 0.0 and 1.0, got %v", percentOpen)
+	}
+	openPos, closedPos, err := g.limits()
 	if err != nil {
 		return err
 	}
-	return nil
+	pos := int(math.Round(float64(closedPos) + percentOpen*float64(openPos-closedPos)))
+
+	ctx, done := g.opMgr.New(ctx)
+	defer done()
+
+	_, err = g.SetPos(ctx, strconv.Itoa(pos))
+	return err
 }
 
-// IsMoving returns whether the gripper is moving.
+// PercentOpen returns the measured jaw position on the SetPercentOpen scale, clamped to [0, 1].
+func (g *robotiqGripper) PercentOpen(ctx context.Context, extra map[string]interface{}) (float64, error) {
+	openPos, closedPos, err := g.limits()
+	if err != nil {
+		return 0, err
+	}
+	pos, err := g.currentPos()
+	if err != nil {
+		return 0, err
+	}
+	percent := float64(pos-closedPos) / float64(openPos-closedPos)
+	return math.Max(0, math.Min(1, percent)), nil
+}
+
+// Properties reports that the gripper supports SetPercentOpen and PercentOpen.
+func (g *robotiqGripper) Properties(ctx context.Context, extra map[string]interface{}) (gripper.Properties, error) {
+	return gripper.Properties{PercentOpenSupported: true}, nil
+}
+
+// IsMoving returns true while a move is in flight or the jaw is still travelling to its target.
 func (g *robotiqGripper) IsMoving(ctx context.Context) (bool, error) {
-	return g.opMgr.OpRunning(), nil
+	if g.opMgr.OpRunning() {
+		return true, nil
+	}
+	gto, err := g.Get("GTO")
+	if err != nil {
+		return false, err
+	}
+	// gOBJ is only valid while gGTO is 1.
+	if gto != "GTO 1" {
+		return false, nil
+	}
+	obj, err := g.Get("OBJ")
+	if err != nil {
+		return false, err
+	}
+	return obj == "OBJ 0", nil
 }
 
 // ModelFrame returns the gripper's static geometry model.
@@ -413,7 +503,7 @@ func (g *robotiqGripper) Geometries(ctx context.Context, extra map[string]interf
 	return g.geometries, nil
 }
 
-// DoCommand exposes raw position control.
+// DoCommand exposes raw position control. Deprecated in favor of SetPercentOpen and PercentOpen.
 // Raw Robotiq units: 0 = fully open, 255 = fully closed (bounded by calibrated openLimit/closeLimit).
 //
 //	{"get": true}                     -> {"pos": <int>}        current position
@@ -424,17 +514,15 @@ func (g *robotiqGripper) Geometries(ctx context.Context, extra map[string]interf
 // new command preempts the last without waiting for the jaw to arrive.
 func (g *robotiqGripper) DoCommand(ctx context.Context, cmd map[string]interface{}) (map[string]interface{}, error) {
 	if cmd["get"] == true {
-		raw, err := g.Get("POS")
+		g.warnDeprecated(ctx)
+		pos, err := g.currentPos()
 		if err != nil {
 			return nil, err
-		}
-		pos, err := strconv.Atoi(strings.TrimPrefix(raw, "POS "))
-		if err != nil {
-			return nil, errors.Wrapf(err, "bad POS response %q", raw)
 		}
 		return map[string]interface{}{"pos": pos}, nil
 	}
 	if posF, ok := cmd["set"].(float64); ok {
+		g.warnDeprecated(ctx)
 		pos := int(math.Round(math.Max(0, math.Min(255, posF))))
 
 		// Starting a new operation cancels any in-flight Open/Close/blocking set poll loop.
@@ -442,7 +530,7 @@ func (g *robotiqGripper) DoCommand(ctx context.Context, cmd map[string]interface
 		defer done()
 
 		if wait, ok := cmd["wait"].(bool); ok && !wait {
-			if err := g.Set("POS", strconv.Itoa(pos)); err != nil {
+			if err := g.setTarget(strconv.Itoa(pos)); err != nil {
 				return nil, err
 			}
 			return map[string]interface{}{"position": pos}, nil
@@ -453,4 +541,10 @@ func (g *robotiqGripper) DoCommand(ctx context.Context, cmd map[string]interface
 		return map[string]interface{}{"position": pos}, nil
 	}
 	return nil, errors.Errorf("unknown command %v; expected {\"get\": true} or {\"set\": <0-255>}", cmd)
+}
+
+func (g *robotiqGripper) warnDeprecated(ctx context.Context) {
+	g.deprecationOnce.Do(func() {
+		g.logger.CWarnf(ctx, "the \"set\" and \"get\" DoCommands are deprecated; use SetPercentOpen and GetPercentOpen instead")
+	})
 }

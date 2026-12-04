@@ -40,7 +40,16 @@ The following attributes are available for `viam:robotiq:2f-grippers` grippers:
   }
 ```
 
+### Percent open
+
+The gripper supports `SetPercentOpen`, `GetPercentOpen` and `GetProperties` (which reports `percent_open_supported: true`). `0.0` is the calibrated closed limit (where `Grab` moves to) and `1.0` is the calibrated open limit (where `Open` moves to), linear in between. Both limits are detected when the gripper starts up, so start it with nothing between the fingers.
+
+`SetPercentOpen` blocks until the jaw arrives or stalls on an object. A newer move, `Stop` or a cancelled context ends the wait early with a cancellation error, so a stream of `SetPercentOpen` calls (e.g. from a policy at a fixed rate) tracks the latest value. `Stop` halts the jaw; the next move resumes motion. `IsMoving` is true while a move is in flight or the jaw is still travelling to its target.
+
 ### DoCommand
+
+> [!NOTE]
+> The `get` and `set` commands are deprecated. Use `GetPercentOpen` and `SetPercentOpen` instead. They still work, but the first use logs a warning.
 
 Raw position control. Robotiq units: `0` = fully open, `255` = fully closed (bounded by the calibrated open/close limits detected at startup). Any other command returns an error.
 
