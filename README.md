@@ -1,5 +1,14 @@
 # [`robotiq` module](https://github.com/viam-modules/robotiq)
 
+This branch, `viamdemo-registry` of the fork `ashitaka1/robotiq`, is the source of the private registry module `viamdemo:robotiq` in the viamdemo organization. It is the fork's `main` with this module ID, and Viam's cloud build compiles it for linux/amd64 and linux/arm64. The module's model is `viamdemo:robotiq:2f-grippers`, because the registry lists a module's models only when they are in the module's namespace. The module also registers upstream's model name, `viam:robotiq:2f-grippers`, so that a config written for `viam:robotiq` works after its module entry names `viamdemo:robotiq`. The rest of this README describes the model under upstream's name.
+
+To publish a new version, merge the fork's `main` into this branch, push it, and start the cloud build with a `viam login` to the organization:
+
+```sh
+viam module build start --version <version> --ref viamdemo-registry --platforms linux/amd64,linux/arm64
+viam module build list   # Done when the version is in the registry
+```
+
 This [robotiq module](https://app.viam.com/module/viam/robotiq) implements a robotiq [2f-grippers gripper](https://robotiq.com/products/adaptive-grippers#Two-Finger-Gripper), using the [`rdk:component:gripper` API](https://docs.viam.com/appendix/apis/components/gripper/).
 
 > [!NOTE]

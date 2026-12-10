@@ -8,6 +8,7 @@ import (
 	"go.viam.com/rdk/components/gripper"
 	"go.viam.com/rdk/logging"
 	"go.viam.com/rdk/module"
+	"go.viam.com/rdk/resource"
 	"go.viam.com/utils"
 )
 
@@ -21,8 +22,10 @@ func mainWithArgs(ctx context.Context, args []string, logger logging.Logger) err
 		return err
 	}
 
-	if err = module.AddModelFromRegistry(ctx, gripper.API, robotiq.Model); err != nil {
-		return err
+	for _, model := range []resource.Model{robotiq.Model, robotiq.UpstreamModel} {
+		if err = module.AddModelFromRegistry(ctx, gripper.API, model); err != nil {
+			return err
+		}
 	}
 
 	err = module.Start(ctx)

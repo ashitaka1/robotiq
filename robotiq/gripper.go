@@ -25,8 +25,12 @@ import (
 	"go.viam.com/utils"
 )
 
-// Model for viam supported robotiq 2f-grippers.
-var Model = resource.NewModel("viam", "robotiq", "2f-grippers")
+// Model is the model that the private registry module viamdemo:robotiq lists for the 2F grippers.
+var Model = resource.NewModel("viamdemo", "robotiq", "2f-grippers")
+
+// UpstreamModel is the model name of upstream viam:robotiq. The module registers it too, so that a
+// config written for viam:robotiq needs only the new module ID.
+var UpstreamModel = resource.NewModel("viam", "robotiq", "2f-grippers")
 
 // The force and speed that the gripper uses when the config gives none, on the gripper's scale
 // of 0 to 255.
@@ -64,7 +68,7 @@ func orDefault(v *int, def int) int {
 }
 
 func init() {
-	resource.RegisterComponent(gripper.API, Model, resource.Registration[gripper.Gripper, *Config]{
+	registration := resource.Registration[gripper.Gripper, *Config]{
 		Constructor: func(
 			ctx context.Context, _ resource.Dependencies, conf resource.Config, logger logging.Logger,
 		) (gripper.Gripper, error) {
@@ -74,7 +78,9 @@ func init() {
 			}
 			return newGripper(ctx, conf, newConf, logger)
 		},
-	})
+	}
+	resource.RegisterComponent(gripper.API, Model, registration)
+	resource.RegisterComponent(gripper.API, UpstreamModel, registration)
 }
 
 // robotiqGripper TODO.

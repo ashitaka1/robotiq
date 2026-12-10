@@ -1,21 +1,24 @@
 {
   "$schema": "https://dl.viam.dev/module.schema.json",
-  "module_id": "viam:robotiq",
-  "visibility": "public",
-  "url": "https://github.com/viam-modules/robotiq",
-  "description": "Go module for robotiq 2f-grippers gripper, compatible with Viam",
+  "module_id": "viamdemo:robotiq",
+  "visibility": "private",
+  "url": "https://github.com/ashitaka1/robotiq",
+  "description": "Robotiq 2F gripper driver from the ashitaka1/robotiq fork of viam:robotiq 0.0.8, for the industrial automation demo: every move re-arms the go-to bit, and start-up activates the gripper only when it needs it.",
   "models": [
     {
       "api": "rdk:component:gripper",
-      "model": "viam:robotiq:2f-grippers",
-      "markdown_link" : "README.md#configure-your-2f-grippers-gripper",
-      "short_description" : "driver for robotiq 2f series grippers using serial or usb commands"
+      "model": "viamdemo:robotiq:2f-grippers",
+      "markdown_link": "README.md#configure-your-2f-grippers-gripper",
+      "short_description": "driver for robotiq 2f series grippers using serial or usb commands"
     }
   ],
   "build": {
     "build": "make module",
     "path": "bin/module.tar.gz",
-    "arch" : ["linux/arm64", "linux/amd64", "darwin/arm64"]
+    "arch": [
+      "linux/amd64",
+      "linux/arm64"
+    ]
   },
   "entrypoint": "bin/robotiq"
 }
