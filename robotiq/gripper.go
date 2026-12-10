@@ -28,9 +28,19 @@ import (
 // Model for viam supported robotiq 2f-grippers.
 var Model = resource.NewModel("viam", "robotiq", "2f-grippers")
 
+// The force and speed that the gripper uses when the config gives none, on the gripper's scale
+// of 0 to 255.
+const (
+	defaultForce = 200
+	defaultSpeed = 255
+)
+
 // Config is used for converting config attributes.
 type Config struct {
 	Host string `json:"host"`
+	// Force and Speed are the gripper's FOR and SPE registers, from 0 to 255.
+	Force *int `json:"force,omitempty"`
+	Speed *int `json:"speed,omitempty"`
 }
 
 // Validate ensures all parts of the config are valid.
@@ -38,7 +48,19 @@ func (cfg *Config) Validate(path string) ([]string, []string, error) {
 	if cfg.Host == "" {
 		return nil, nil, resource.NewConfigValidationFieldRequiredError(path, "host")
 	}
+	for name, v := range map[string]*int{"force": cfg.Force, "speed": cfg.Speed} {
+		if v != nil && (*v < 0 || *v > 255) {
+			return nil, nil, resource.NewConfigValidationError(path, errors.Errorf("%s must be from 0 to 255, got %d", name, *v))
+		}
+	}
 	return nil, nil, nil
+}
+
+func orDefault(v *int, def int) int {
+	if v == nil {
+		return def
+	}
+	return *v
 }
 
 func init() {
@@ -50,7 +72,7 @@ func init() {
 			if err != nil {
 				return nil, err
 			}
-			return newGripper(ctx, conf, newConf.Host, logger)
+			return newGripper(ctx, conf, newConf, logger)
 		},
 	})
 }
@@ -136,12 +158,26 @@ func geometryModel(name string, geoms []spatialmath.Geometry) (referenceframe.Mo
 	return cfg.ParseConfig(name)
 }
 
-// newGripper instantiates a new Gripper of robotiqGripper type.
-func newGripper(ctx context.Context, conf resource.Config, host string, logger logging.Logger) (gripper.Gripper, error) {
-	conn, err := net.Dial("tcp", host+":63352")
+// newGripper connects to the gripper's socket on host and starts the gripper.
+func newGripper(ctx context.Context, conf resource.Config, attrs *Config, logger logging.Logger) (gripper.Gripper, error) {
+	conn, err := net.Dial("tcp", attrs.Host+":63352")
 	if err != nil {
 		return nil, err
 	}
+	g, err := startGripper(ctx, conn, conf, attrs, logger)
+	if err != nil {
+		conn.Close() //nolint:errcheck
+		return nil, err
+	}
+	return g, nil
+}
+
+// startGripper reads the gripper's status and activates it only when it is not activated or has a
+// fault. An activated gripper keeps its jaws where they are, because they may hold a part, and its
+// open and close limits stay at 0 and 255 instead of being measured.
+func startGripper(
+	ctx context.Context, conn net.Conn, conf resource.Config, attrs *Config, logger logging.Logger,
+) (*robotiqGripper, error) {
 	g := &robotiqGripper{
 		Named:      conf.ResourceName().AsNamed(),
 		conn:       conn,
@@ -152,20 +188,34 @@ func newGripper(ctx context.Context, conf resource.Config, host string, logger l
 		geometries: []spatialmath.Geometry{},
 	}
 
-	init := [][]string{
-		{"ACT", "1"},   // robot activate
-		{"GTO", "1"},   // gripper activate
-		{"FOR", "200"}, // force (0-255)
-		{"SPE", "255"}, // speed (0-255)
+	st, err := g.readStatus()
+	if err != nil {
+		return nil, err
 	}
-	err = g.MultiSet(ctx, init)
+	activated := st.act == 1 && st.sta == staActivated && st.flt == 0
+	if activated {
+		logger.CInfof(ctx, "gripper is already activated without a fault (position %d, object status %d), "+
+			"so the module skips activation and calibration and leaves the jaws where they are", st.pos, st.obj)
+	} else {
+		logger.CInfof(ctx, "gripper is not ready (ACT %d, STA %d, FLT %d), so the module resets and activates it",
+			st.act, st.sta, st.flt)
+		if err := g.activate(ctx); err != nil {
+			return nil, err
+		}
+	}
+
+	err = g.MultiSet(ctx, [][]string{
+		{"FOR", strconv.Itoa(orDefault(attrs.Force, defaultForce))},
+		{"SPE", strconv.Itoa(orDefault(attrs.Speed, defaultSpeed))},
+	})
 	if err != nil {
 		return nil, err
 	}
 
-	err = g.Calibrate(ctx) // TODO(erh): should this live elsewhere?
-	if err != nil {
-		return nil, err
+	if !activated {
+		if err := g.Calibrate(ctx); err != nil {
+			return nil, err
+		}
 	}
 
 	if conf.Frame != nil && conf.Frame.Geometry != nil {
@@ -186,6 +236,68 @@ func newGripper(ctx context.Context, conf resource.Config, host string, logger l
 	}
 
 	return g, nil
+}
+
+// staActivated is the gSTA value of a gripper whose activation is complete.
+const staActivated = 3
+
+// activationTimeout bounds the wait for gSTA to reach staActivated after the module sets rACT.
+const activationTimeout = 15 * time.Second
+
+// gripperStatus is the gripper's status registers: gACT, gSTA, gFLT, gOBJ and the jaws' position.
+type gripperStatus struct {
+	act, sta, flt, obj, pos int
+}
+
+func (g *robotiqGripper) readStatus() (gripperStatus, error) {
+	var st gripperStatus
+	for _, r := range []struct {
+		name string
+		dst  *int
+	}{{"ACT", &st.act}, {"STA", &st.sta}, {"FLT", &st.flt}, {"OBJ", &st.obj}, {"POS", &st.pos}} {
+		v, err := g.getInt(r.name)
+		if err != nil {
+			return gripperStatus{}, err
+		}
+		*r.dst = v
+	}
+	return st, nil
+}
+
+// getInt reads a register whose reply is the register's name and an integer, such as "STA 3".
+func (g *robotiqGripper) getInt(name string) (int, error) {
+	raw, err := g.Get(name)
+	if err != nil {
+		return 0, err
+	}
+	v, err := strconv.Atoi(strings.TrimPrefix(raw, name+" "))
+	if err != nil {
+		return 0, errors.Wrapf(err, "bad %s response %q", name, raw)
+	}
+	return v, nil
+}
+
+// activate resets the gripper, which clears a fault, and activates it. Activation closes and opens
+// the jaws.
+func (g *robotiqGripper) activate(ctx context.Context) error {
+	if err := g.MultiSet(ctx, [][]string{{"ACT", "0"}, {"ACT", "1"}}); err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(ctx, activationTimeout)
+	defer cancel()
+	for {
+		sta, err := g.getInt("STA")
+		if err != nil {
+			return err
+		}
+		if sta == staActivated {
+			g.logger.CInfof(ctx, "gripper activated")
+			return nil
+		}
+		if !utils.SelectContextOrWait(ctx, 100*time.Millisecond) {
+			return errors.Wrapf(ctx.Err(), "gripper activation did not complete (STA %d)", sta)
+		}
+	}
 }
 
 // MultiSet TODO.
@@ -261,10 +373,18 @@ func (g *robotiqGripper) read() (string, error) {
 	return strings.TrimSpace(string(buf[0:x])), nil
 }
 
+// goTo requests position pos and sets the go-to bit. Stop clears the bit, and the gripper ignores
+// every position request until something sets it again, so each move sets it.
+func (g *robotiqGripper) goTo(pos string) error {
+	if err := g.Set("POS", pos); err != nil {
+		return err
+	}
+	return g.Set("GTO", "1")
+}
+
 // SetPos returns true iff reached desired position.
 func (g *robotiqGripper) SetPos(ctx context.Context, pos string) (bool, error) {
-	err := g.Set("POS", pos)
-	if err != nil {
+	if err := g.goTo(pos); err != nil {
 		return false, err
 	}
 
@@ -364,7 +484,7 @@ func (g *robotiqGripper) Calibrate(ctx context.Context) error {
 	return nil
 }
 
-// Stop is unimplemented for robotiqGripper.
+// Stop stops the jaws by clearing the go-to bit. The next move sets it again (goTo).
 func (g *robotiqGripper) Stop(ctx context.Context, extra map[string]interface{}) error {
 	// RSDK-388: Implement Stop
 	err := g.Set("GTO", "0")
@@ -424,13 +544,9 @@ func (g *robotiqGripper) Geometries(ctx context.Context, extra map[string]interf
 // new command preempts the last without waiting for the jaw to arrive.
 func (g *robotiqGripper) DoCommand(ctx context.Context, cmd map[string]interface{}) (map[string]interface{}, error) {
 	if cmd["get"] == true {
-		raw, err := g.Get("POS")
+		pos, err := g.getInt("POS")
 		if err != nil {
 			return nil, err
-		}
-		pos, err := strconv.Atoi(strings.TrimPrefix(raw, "POS "))
-		if err != nil {
-			return nil, errors.Wrapf(err, "bad POS response %q", raw)
 		}
 		return map[string]interface{}{"pos": pos}, nil
 	}
@@ -442,7 +558,7 @@ func (g *robotiqGripper) DoCommand(ctx context.Context, cmd map[string]interface
 		defer done()
 
 		if wait, ok := cmd["wait"].(bool); ok && !wait {
-			if err := g.Set("POS", strconv.Itoa(pos)); err != nil {
+			if err := g.goTo(strconv.Itoa(pos)); err != nil {
 				return nil, err
 			}
 			return map[string]interface{}{"position": pos}, nil
