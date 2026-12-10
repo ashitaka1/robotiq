@@ -24,6 +24,10 @@ The following attributes are available for `viam:robotiq:2f-grippers` grippers:
 | Attribute | Type | Required? | Description |
 | --------- | ---- | --------- | ----------  |
 | `host` | string | **Required** | The host address of your gripper machine. |
+| `force` | int | Optional | The grip force, from `0` to `255`, which the gripper's `FOR` register takes. Default: `200`. |
+| `speed` | int | Optional | The jaw speed, from `0` to `255`, which the gripper's `SPE` register takes. Default: `255`. |
+
+Every move, including `set`, sets the gripper's go-to bit (`GTO 1`). `Stop` clears it, and the gripper ignores position requests while it is clear, so the next move after a `Stop` moves the jaws again.
 
 ## Example configuration
 

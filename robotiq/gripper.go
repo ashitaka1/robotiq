@@ -28,9 +28,19 @@ import (
 // Model for viam supported robotiq 2f-grippers.
 var Model = resource.NewModel("viam", "robotiq", "2f-grippers")
 
+// The force and speed that the gripper uses when the config gives none, on the gripper's scale
+// of 0 to 255.
+const (
+	defaultForce = 200
+	defaultSpeed = 255
+)
+
 // Config is used for converting config attributes.
 type Config struct {
 	Host string `json:"host"`
+	// Force and Speed are the gripper's FOR and SPE registers, from 0 to 255.
+	Force *int `json:"force,omitempty"`
+	Speed *int `json:"speed,omitempty"`
 }
 
 // Validate ensures all parts of the config are valid.
@@ -38,7 +48,19 @@ func (cfg *Config) Validate(path string) ([]string, []string, error) {
 	if cfg.Host == "" {
 		return nil, nil, resource.NewConfigValidationFieldRequiredError(path, "host")
 	}
+	for name, v := range map[string]*int{"force": cfg.Force, "speed": cfg.Speed} {
+		if v != nil && (*v < 0 || *v > 255) {
+			return nil, nil, resource.NewConfigValidationError(path, errors.Errorf("%s must be from 0 to 255, got %d", name, *v))
+		}
+	}
 	return nil, nil, nil
+}
+
+func orDefault(v *int, def int) int {
+	if v == nil {
+		return def
+	}
+	return *v
 }
 
 func init() {
@@ -50,7 +72,7 @@ func init() {
 			if err != nil {
 				return nil, err
 			}
-			return newGripper(ctx, conf, newConf.Host, logger)
+			return newGripper(ctx, conf, newConf, logger)
 		},
 	})
 }
@@ -137,8 +159,8 @@ func geometryModel(name string, geoms []spatialmath.Geometry) (referenceframe.Mo
 }
 
 // newGripper instantiates a new Gripper of robotiqGripper type.
-func newGripper(ctx context.Context, conf resource.Config, host string, logger logging.Logger) (gripper.Gripper, error) {
-	conn, err := net.Dial("tcp", host+":63352")
+func newGripper(ctx context.Context, conf resource.Config, attrs *Config, logger logging.Logger) (gripper.Gripper, error) {
+	conn, err := net.Dial("tcp", attrs.Host+":63352")
 	if err != nil {
 		return nil, err
 	}
@@ -155,8 +177,8 @@ func newGripper(ctx context.Context, conf resource.Config, host string, logger l
 	init := [][]string{
 		{"ACT", "1"},   // robot activate
 		{"GTO", "1"},   // gripper activate
-		{"FOR", "200"}, // force (0-255)
-		{"SPE", "255"}, // speed (0-255)
+		{"FOR", strconv.Itoa(orDefault(attrs.Force, defaultForce))}, // force (0-255)
+		{"SPE", strconv.Itoa(orDefault(attrs.Speed, defaultSpeed))}, // speed (0-255)
 	}
 	err = g.MultiSet(ctx, init)
 	if err != nil {
@@ -261,10 +283,18 @@ func (g *robotiqGripper) read() (string, error) {
 	return strings.TrimSpace(string(buf[0:x])), nil
 }
 
+// goTo requests position pos and sets the go-to bit. Stop clears the bit, and the gripper ignores
+// every position request until something sets it again, so each move sets it.
+func (g *robotiqGripper) goTo(pos string) error {
+	if err := g.Set("POS", pos); err != nil {
+		return err
+	}
+	return g.Set("GTO", "1")
+}
+
 // SetPos returns true iff reached desired position.
 func (g *robotiqGripper) SetPos(ctx context.Context, pos string) (bool, error) {
-	err := g.Set("POS", pos)
-	if err != nil {
+	if err := g.goTo(pos); err != nil {
 		return false, err
 	}
 
@@ -364,7 +394,7 @@ func (g *robotiqGripper) Calibrate(ctx context.Context) error {
 	return nil
 }
 
-// Stop is unimplemented for robotiqGripper.
+// Stop stops the jaws by clearing the go-to bit. The next move sets it again (goTo).
 func (g *robotiqGripper) Stop(ctx context.Context, extra map[string]interface{}) error {
 	// RSDK-388: Implement Stop
 	err := g.Set("GTO", "0")
@@ -442,7 +472,7 @@ func (g *robotiqGripper) DoCommand(ctx context.Context, cmd map[string]interface
 		defer done()
 
 		if wait, ok := cmd["wait"].(bool); ok && !wait {
-			if err := g.Set("POS", strconv.Itoa(pos)); err != nil {
+			if err := g.goTo(strconv.Itoa(pos)); err != nil {
 				return nil, err
 			}
 			return map[string]interface{}{"position": pos}, nil
