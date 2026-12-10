@@ -158,12 +158,26 @@ func geometryModel(name string, geoms []spatialmath.Geometry) (referenceframe.Mo
 	return cfg.ParseConfig(name)
 }
 
-// newGripper instantiates a new Gripper of robotiqGripper type.
+// newGripper connects to the gripper's socket on host and starts the gripper.
 func newGripper(ctx context.Context, conf resource.Config, attrs *Config, logger logging.Logger) (gripper.Gripper, error) {
 	conn, err := net.Dial("tcp", attrs.Host+":63352")
 	if err != nil {
 		return nil, err
 	}
+	g, err := startGripper(ctx, conn, conf, attrs, logger)
+	if err != nil {
+		conn.Close() //nolint:errcheck
+		return nil, err
+	}
+	return g, nil
+}
+
+// startGripper reads the gripper's status and activates it only when it is not activated or has a
+// fault. An activated gripper keeps its jaws where they are, because they may hold a part, and its
+// open and close limits stay at 0 and 255 instead of being measured.
+func startGripper(
+	ctx context.Context, conn net.Conn, conf resource.Config, attrs *Config, logger logging.Logger,
+) (*robotiqGripper, error) {
 	g := &robotiqGripper{
 		Named:      conf.ResourceName().AsNamed(),
 		conn:       conn,
@@ -174,20 +188,34 @@ func newGripper(ctx context.Context, conf resource.Config, attrs *Config, logger
 		geometries: []spatialmath.Geometry{},
 	}
 
-	init := [][]string{
-		{"ACT", "1"},   // robot activate
-		{"GTO", "1"},   // gripper activate
-		{"FOR", strconv.Itoa(orDefault(attrs.Force, defaultForce))}, // force (0-255)
-		{"SPE", strconv.Itoa(orDefault(attrs.Speed, defaultSpeed))}, // speed (0-255)
+	st, err := g.readStatus()
+	if err != nil {
+		return nil, err
 	}
-	err = g.MultiSet(ctx, init)
+	activated := st.act == 1 && st.sta == staActivated && st.flt == 0
+	if activated {
+		logger.CInfof(ctx, "gripper is already activated without a fault (position %d, object status %d), "+
+			"so the module skips activation and calibration and leaves the jaws where they are", st.pos, st.obj)
+	} else {
+		logger.CInfof(ctx, "gripper is not ready (ACT %d, STA %d, FLT %d), so the module resets and activates it",
+			st.act, st.sta, st.flt)
+		if err := g.activate(ctx); err != nil {
+			return nil, err
+		}
+	}
+
+	err = g.MultiSet(ctx, [][]string{
+		{"FOR", strconv.Itoa(orDefault(attrs.Force, defaultForce))},
+		{"SPE", strconv.Itoa(orDefault(attrs.Speed, defaultSpeed))},
+	})
 	if err != nil {
 		return nil, err
 	}
 
-	err = g.Calibrate(ctx) // TODO(erh): should this live elsewhere?
-	if err != nil {
-		return nil, err
+	if !activated {
+		if err := g.Calibrate(ctx); err != nil {
+			return nil, err
+		}
 	}
 
 	if conf.Frame != nil && conf.Frame.Geometry != nil {
@@ -208,6 +236,68 @@ func newGripper(ctx context.Context, conf resource.Config, attrs *Config, logger
 	}
 
 	return g, nil
+}
+
+// staActivated is the gSTA value of a gripper whose activation is complete.
+const staActivated = 3
+
+// activationTimeout bounds the wait for gSTA to reach staActivated after the module sets rACT.
+const activationTimeout = 15 * time.Second
+
+// gripperStatus is the gripper's status registers: gACT, gSTA, gFLT, gOBJ and the jaws' position.
+type gripperStatus struct {
+	act, sta, flt, obj, pos int
+}
+
+func (g *robotiqGripper) readStatus() (gripperStatus, error) {
+	var st gripperStatus
+	for _, r := range []struct {
+		name string
+		dst  *int
+	}{{"ACT", &st.act}, {"STA", &st.sta}, {"FLT", &st.flt}, {"OBJ", &st.obj}, {"POS", &st.pos}} {
+		v, err := g.getInt(r.name)
+		if err != nil {
+			return gripperStatus{}, err
+		}
+		*r.dst = v
+	}
+	return st, nil
+}
+
+// getInt reads a register whose reply is the register's name and an integer, such as "STA 3".
+func (g *robotiqGripper) getInt(name string) (int, error) {
+	raw, err := g.Get(name)
+	if err != nil {
+		return 0, err
+	}
+	v, err := strconv.Atoi(strings.TrimPrefix(raw, name+" "))
+	if err != nil {
+		return 0, errors.Wrapf(err, "bad %s response %q", name, raw)
+	}
+	return v, nil
+}
+
+// activate resets the gripper, which clears a fault, and activates it. Activation closes and opens
+// the jaws.
+func (g *robotiqGripper) activate(ctx context.Context) error {
+	if err := g.MultiSet(ctx, [][]string{{"ACT", "0"}, {"ACT", "1"}}); err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(ctx, activationTimeout)
+	defer cancel()
+	for {
+		sta, err := g.getInt("STA")
+		if err != nil {
+			return err
+		}
+		if sta == staActivated {
+			g.logger.CInfof(ctx, "gripper activated")
+			return nil
+		}
+		if !utils.SelectContextOrWait(ctx, 100*time.Millisecond) {
+			return errors.Wrapf(ctx.Err(), "gripper activation did not complete (STA %d)", sta)
+		}
+	}
 }
 
 // MultiSet TODO.
@@ -454,13 +544,9 @@ func (g *robotiqGripper) Geometries(ctx context.Context, extra map[string]interf
 // new command preempts the last without waiting for the jaw to arrive.
 func (g *robotiqGripper) DoCommand(ctx context.Context, cmd map[string]interface{}) (map[string]interface{}, error) {
 	if cmd["get"] == true {
-		raw, err := g.Get("POS")
+		pos, err := g.getInt("POS")
 		if err != nil {
 			return nil, err
-		}
-		pos, err := strconv.Atoi(strings.TrimPrefix(raw, "POS "))
-		if err != nil {
-			return nil, errors.Wrapf(err, "bad POS response %q", raw)
 		}
 		return map[string]interface{}{"pos": pos}, nil
 	}

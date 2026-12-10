@@ -29,6 +29,8 @@ The following attributes are available for `viam:robotiq:2f-grippers` grippers:
 
 Every move, including `set`, sets the gripper's go-to bit (`GTO 1`). `Stop` clears it, and the gripper ignores position requests while it is clear, so the next move after a `Stop` moves the jaws again.
 
+When the module starts, it reads the gripper's status registers. If the gripper is activated (`ACT 1`, `STA 3`) and has no fault (`FLT 0`), the module leaves the jaws where they are, so a part that they hold stays held, and it doesn't measure the open and close limits, which stay at `0` and `255`. Otherwise it resets and activates the gripper, which closes and opens the jaws, and then measures the limits by opening and closing the jaws. The module's log says which of the two it did.
+
 ## Example configuration
 
 ```json
@@ -46,7 +48,7 @@ Every move, including `set`, sets the gripper's go-to bit (`GTO 1`). `Stop` clea
 
 ### DoCommand
 
-Raw position control. Robotiq units: `0` = fully open, `255` = fully closed (bounded by the calibrated open/close limits detected at startup). Any other command returns an error.
+Raw position control. Robotiq units: `0` = fully open, `255` = fully closed (bounded by the open and close limits, which the module measures when it activates the gripper). Any other command returns an error.
 
 **`get`** — Read the current jaw position.
 ```json
